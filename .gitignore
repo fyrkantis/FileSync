@@ -1,0 +1,14 @@
+# Build output (bundles are attached to GitHub releases instead)
+dist/
+
+# Python
+__pycache__/
+*.pyc
+
+# Editor / OS clutter
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.vscode/
+.idea/
