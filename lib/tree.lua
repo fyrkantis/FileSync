@@ -1,7 +1,10 @@
--- tree: a synced folder as a manifest (every file and subfolder with its
--- size and CRC-32), safe relative paths, and file reading/writing.
-local hash = require("lib.hash")
-
+-- tree: a synced folder as a manifest (every file with its size and
+-- modification time, every subfolder), safe relative paths, and file
+-- reading/writing.
+--
+-- Changed files are found by size and modification time. All computers on a
+-- Minecraft server share one clock, so a file changed on the server after a
+-- client downloaded it is always newer than the client's copy.
 local M = {}
 
 -- A relative path inside the synced folder, normalised ("a//b/./c" ->
@@ -65,32 +68,20 @@ function M.keys(t)
 end
 
 -- Scans `root` into a manifest: { [relative path] = entry }, where a file's
--- entry is { size = n, crc = "8 hex digits" } and a folder's is
--- { dir = true }. `cache` (optional, the previous scan's
--- result) avoids re-reading files whose size and modification time haven't
--- changed. `yield` is passed on to the CRC calculation.
-function M.scan(root, cache, yield)
+-- entry is { size = bytes, modified = ms } and a folder's is { dir = true }.
+function M.scan(root)
   local files = {}
   if not fs.isDir(root) then return files end
   local function walk(rel)
     for _, name in ipairs(fs.list(fs.combine(root, rel))) do
       local relPath = rel == "" and name or rel .. "/" .. name
       local full = fs.combine(root, relPath)
-      if fs.isDir(full) then
+      local attr = fs.attributes(full)
+      if attr.isDir then
         files[relPath] = { dir = true }
         walk(relPath)
       else
-        local attr = fs.attributes(full)
-        local modified = attr.modified or attr.modification or 0
-        local old = cache and cache[relPath]
-        if old and not old.dir and old.size == attr.size and old.modified == modified then
-          files[relPath] = old
-        else
-          local data = M.read(full)
-          if data then
-            files[relPath] = { size = #data, crc = hash.crc32(data, yield), modified = modified }
-          end
-        end
+        files[relPath] = { size = attr.size, modified = attr.modified or attr.modification or 0 }
       end
     end
   end
@@ -98,25 +89,23 @@ function M.scan(root, cache, yield)
   return files
 end
 
--- The manifest as sent over rednet (without local details like
--- modification times).
-function M.public(files)
-  local out = {}
-  for path, e in pairs(files) do
-    out[path] = e.dir and { dir = true } or { size = e.size, crc = e.crc }
+-- True if two manifests list the same files and folders, with the same sizes
+-- and modification times.
+function M.equal(a, b)
+  for path, e in pairs(a) do
+    local o = b[path]
+    if not o or o.dir ~= e.dir or o.size ~= e.size or o.modified ~= e.modified then return false end
   end
-  return out
+  for path in pairs(b) do
+    if not a[path] then return false end
+  end
+  return true
 end
 
--- A short fingerprint of a whole manifest: equal fingerprints mean equal
--- folders.
-function M.digest(files)
-  local lines = {}
-  for _, path in ipairs(M.keys(files)) do
-    local e = files[path]
-    lines[#lines + 1] = e.dir and path .. "/" or ("%s %d %s"):format(path, e.size, e.crc)
-  end
-  return hash.crc32(table.concat(lines, "\n"))
+-- True if a file with manifest entry `have` should be replaced by one with
+-- entry `want` (missing, a folder, another size, or older).
+function M.differs(have, want)
+  return not have or have.dir or have.size ~= want.size or (want.modified or 0) > (have.modified or 0)
 end
 
 -- Counts the files (not folders) and their total size.

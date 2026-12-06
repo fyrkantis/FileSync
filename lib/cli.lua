@@ -120,27 +120,7 @@ function M.logger(quiet, file)
   end
 end
 
--- Returns a function to call often during long work: it yields every ~2s
--- (avoiding "too long without yielding"). Events that arrive meanwhile are
--- passed to onEvent(ev) (if given) instead of being lost; Ctrl+T raises
--- "Terminated".
-function M.yielder(onEvent)
-  local last = os.epoch("utc")
-  return function()
-    if os.epoch("utc") - last > 2000 then
-      os.queueEvent("filesync_yield")
-      while true do
-        local ev = { os.pullEventRaw() }
-        if ev[1] == "filesync_yield" then break
-        elseif ev[1] == "terminate" then error("Terminated", 0)
-        elseif onEvent then onEvent(ev) end
-      end
-      last = os.epoch("utc")
-    end
-  end
-end
-
--- Reads the shared key: setting filesync.key, else asks (if `ask`).
+-- Reads this computer's key: setting filesync.key, else asks (if `ask`).
 function M.key(ask)
   local key = settings.get("filesync.key")
   if (key == nil or key == "") and ask then

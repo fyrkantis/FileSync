@@ -1,36 +1,10 @@
--- hash: CRC-32 (fast, for spotting changed files) and SHA-256 / HMAC-SHA256
--- (for checking the upload key without sending it over the air).
+-- hash: SHA-256 and HMAC-SHA256, for checking upload keys without sending
+-- them over the air. Only needed with keys (not in the client or -lite builds).
 local band, bor, bxor, bnot = bit32.band, bit32.bor, bit32.bxor, bit32.bnot
 local rshift, lshift, rrotate = bit32.rshift, bit32.lshift, bit32.rrotate
 local byte, char, format = string.byte, string.char, string.format
 
 local M = {}
-
----------------------------------------------------------------------------
--- CRC-32 (the one zip and PNG use)
----------------------------------------------------------------------------
-local CRC = {}
-for i = 0, 255 do
-  local c = i
-  for _ = 1, 8 do
-    if band(c, 1) ~= 0 then c = bxor(0xEDB88320, rshift(c, 1)) else c = rshift(c, 1) end
-  end
-  CRC[i] = c
-end
-
--- CRC-32 of a string as 8 hex digits. `yield` (optional) is called between
--- 4 KB blocks, so long strings don't make the computer stop for too long.
-function M.crc32(s, yield)
-  local c = 0xFFFFFFFF
-  for i = 1, #s, 4096 do
-    local bytes = { byte(s, i, i + 4095) }
-    for j = 1, #bytes do
-      c = bxor(rshift(c, 8), CRC[band(bxor(c, bytes[j]), 0xFF)])
-    end
-    if yield then yield() end
-  end
-  return format("%08x", bnot(c))
-end
 
 ---------------------------------------------------------------------------
 -- SHA-256

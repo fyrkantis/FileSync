@@ -4,7 +4,8 @@ package.path = "/" .. fs.combine(fs.getDir(shell.getRunningProgram()), "?.lua") 
 local cli = require("lib.cli")
 local net = require("lib.net")
 local tree = require("lib.tree")
-local hash = require("lib.hash")
+local features = require("lib.features")
+local auth = features.keys and require("lib.auth")
 
 local USAGE = [[
 Usage:
@@ -12,15 +13,26 @@ Usage:
  syncupload put <file|folder> [path]
                   upload to path (default: same
                   name); a folder's files go into
-                  folder path, only changed ones
+                  folder path, only new/changed
    -m, --mirror   also delete what's in the
                   server's folder but not here
  syncupload get <path> [to]  download
- syncupload rm <path>      delete a file/folder
+ syncupload rm <path> ...  delete files/folders
                   (/ = everything, asks first)
  syncupload mv <path> <to> move or rename
  syncupload mkdir <path>   make a folder
  syncupload status         server and clients
+]] .. (features.keys and [[
+ syncupload login [file]   save your key here
+ syncupload whoami         what your key may do
+ syncupload key ...        user keys (admin):
+   key add <name> <folder> ... [-o <file>]
+                  new key for these folders
+   key set <name> <folder> ...  change folders
+   key renew <name> [-o <file>]  new secret
+   key rm <name>
+   key list
+]] or "") .. [[
  syncupload setup          completion at boot
  syncupload help           this text
 Options:
@@ -30,30 +42,45 @@ Options:
                   deleting everything
 
 Paths on the server are relative to its folder.
-Changes reach all clients within seconds.
-If the server has a key, set the same one here:
- set filesync.key <secret>
-(otherwise you're asked for it).]]
+Changes reach all clients within seconds.]] .. (features.keys and [[
+
+Your key is setting filesync.key: the admin key
+(the server's filesync.key) can change anything,
+a user key ("name:secret", from "key add") only
+its folders. -o writes a new key to a file (e.g.
+on a floppy disk) for "syncupload login <file>".]] or [[
+
+This is syncupload-lite: no keys (it only works
+with servers that don't use any).]])
 
 local SPEC = {
   ["-s"] = { "server", "string" }, ["--server"] = { "server", "string" },
   ["-m"] = { "mirror" }, ["--mirror"] = { "mirror" },
   ["-y"] = { "yes" }, ["--yes"] = { "yes" },
+  ["-o"] = { "output", "string" }, ["--output"] = { "output", "string" },
 }
 local COMMANDS = { "ls", "put", "get", "rm", "mv", "mkdir", "status", "setup", "help" }
+if features.keys then cli.addChoices(COMMANDS, { "login", "whoami", "key" }) end
 
 local function completeArgs(sh, index, text, previous)
   local c = cli.completion()
   if not c then return {} end
   local prev = previous[#previous]
   if prev == "-s" or prev == "--server" then return {} end
+  if prev == "-o" or prev == "--output" then return c.file(sh, text, previous, false) end
   if text:sub(1, 1) == "-" then
-    return c.choice(sh, text, previous, previous[2] == "put" and { "--mirror", "--server", "--yes" }
-                    or { "--server", "--yes" }, true)
+    local o = { "--server", "--yes" }
+    if previous[2] == "put" then o[#o + 1] = "--mirror" end
+    if previous[2] == "key" then o[#o + 1] = "--output" end
+    return c.choice(sh, text, previous, o, true)
   end
   if index == 1 then return c.choice(sh, text, previous, COMMANDS, true) end
-  -- local paths: what put uploads, where get saves to
-  if (previous[2] == "put" and index == 2) or (previous[2] == "get" and index == 3) then
+  if previous[2] == "key" and index == 2 then
+    return c.choice(sh, text, previous, { "add", "set", "renew", "rm", "list" }, true)
+  end
+  -- local paths: what put uploads, where get saves to, login's key file
+  if (previous[2] == "put" and index == 2) or (previous[2] == "get" and index == 3)
+     or (previous[2] == "login" and index == 2) then
     return c.dirOrFile(sh, text, previous, true)
   end
   return {}
@@ -76,7 +103,7 @@ end
 ---------------------------------------------------------------------------
 -- Talking to the server
 ---------------------------------------------------------------------------
-local server = {}  -- id, name, nonce, key, needsKey
+local server = {}  -- id, name, keys (uploads need one), key (ours), files, bytes
 
 local function connect(which)
   if net.open() == 0 then error("No modem found: attach a wireless, ender or wired modem", 0) end
@@ -85,8 +112,7 @@ local function connect(which)
   local hello
   hello, err = net.request(id, { type = "hello" })
   if not hello then error(err, 0) end
-  server = { id = id, name = hello.name, nonce = hello.nonce, needsKey = hello.needsKey,
-             files = hello.files, bytes = hello.bytes, digest = hello.digest }
+  server = { id = id, name = hello.name, keys = hello.keys, files = hello.files, bytes = hello.bytes }
 end
 
 local function request(msg)
@@ -95,18 +121,27 @@ local function request(msg)
   return answer
 end
 
--- Sends a signed change. Returns true, or false plus the server's message.
-local function change(msg)
-  if server.needsKey and not server.key then server.key = cli.key(true) end
-  if server.key then net.sign(server.key, server.nonce, msg) end
-  local answer, err, failed = net.request(server.id, msg)
-  local reply = answer or failed
-  if reply and reply.nonce then server.nonce = reply.nonce end
-  if not answer then
-    if err == "Wrong key" or err == "This server needs a key" then error(err, 0) end
-    return false, err
+-- Sends a request signed with our key (if the server wants one). Returns
+-- the answer, or nil plus the server's message. Key problems stop the
+-- command.
+local function signed(msg)
+  if server.keys then
+    if not auth then error("This server uses keys: use the full syncupload, not -lite", 0) end
+    server.key = server.key or cli.key(true)
+    if not server.key then error("No key given", 0) end
+    auth.sign(server.key, msg)
   end
-  return true
+  local answer, err = net.request(server.id, msg)
+  if not answer and (err == "Wrong key" or err == "This server needs a key" or err:find("^Request ")) then
+    error(err, 0)
+  end
+  return answer, err
+end
+
+-- A signed change: returns true, or false plus the server's message.
+local function change(msg)
+  local answer, err = signed(msg)
+  return answer ~= nil, err
 end
 
 local function manifest()
@@ -170,7 +205,7 @@ local function putFile(localPath, path)
   local data = tree.read(localPath)
   if not data then printError("Can't read " .. localPath); return false end
   write(("%s (%s) "):format(path, tree.size(#data)))
-  local ok, err = change({ type = "put", path = path, data = data, crc = hash.crc32(data) })
+  local ok, err = change({ type = "put", path = path, data = data })
   if ok then colour(colours.green); print("ok") else colour(colours.red); print(err) end
   colour(colours.white)
   return ok
@@ -194,7 +229,8 @@ function commands.put(rest, opts)
     return
   end
 
-  -- a folder: only what's new or different
+  -- a folder: only what's new, or changed here since it was last uploaded
+  -- (all computers on a Minecraft server share one clock)
   local here = tree.scan(src)
   local sent, same, failed, deleted = 0, 0, 0, 0
   if target ~= "" and files[target] and not files[target].dir then
@@ -210,7 +246,7 @@ function commands.put(rest, opts)
         local ok, err = change({ type = "mkdir", path = path })
         if not ok then printError(path .. ": " .. err); failed = failed + 1 end
       end
-    elseif r and not r.dir and r.size == e.size and r.crc == e.crc then
+    elseif not tree.differs(r, e) then
       same = same + 1
     else
       if r and r.dir then change({ type = "delete", path = path }) end
@@ -253,7 +289,6 @@ function commands.get(rest, opts)
   local dest = shell.resolve(rest[2] or (path == "" and server.name or fs.getName(path)))
   local function fetch(remote, to)
     local f = request({ type = "get", path = remote })
-    if hash.crc32(f.data) ~= f.crc then error("Damaged in transfer, try again", 0) end
     local ok, err = tree.write(to, f.data)
     if not ok then error(err, 0) end
     print(("%s -> /%s (%s)"):format(remote, to, tree.size(#f.data)))
@@ -313,7 +348,7 @@ function commands.status()
   print(("Server %s (#%d): %s, %s"):format(server.name, server.id, tree.files(server.files or 0),
     tree.size(server.bytes or 0)))
   colour(colours.white)
-  print(server.needsKey and "Uploads need the key" or "No key: anyone can upload")
+  print(server.keys and "Uploads need a key" or "No keys: anyone can upload")
   if #s.clients == 0 then print("No clients have checked in yet"); return end
   local rows = { colours.lightGrey, { "ID", "Label", "State", "Seen" } }
   local function ago(sec)
@@ -335,6 +370,128 @@ function commands.status()
 end
 
 ---------------------------------------------------------------------------
+-- Keys (not in syncupload-lite)
+---------------------------------------------------------------------------
+if features.keys then
+  local function describe(who)
+    if who.open then
+      print("The server has no admin key: anyone can change everything")
+    elseif who.admin then
+      print("Admin key: you can change everything and manage keys")
+    else
+      print(("Key %s: you can change %s"):format(who.user, table.concat(who.folders, ", ")))
+    end
+  end
+
+  function commands.whoami()
+    if not server.keys then describe({ open = true }); return end
+    local who, err = signed({ type = "whoami" })
+    if not who then error(err, 0) end
+    describe(who)
+  end
+
+  -- "login [file]": saves a key (typed, or read from a file) as this
+  -- computer's filesync.key, after checking it with the server.
+  function commands.login(rest)
+    local key
+    if rest[1] then
+      key = tree.read(shell.resolve(rest[1]))
+      if not key then error("Can't read " .. rest[1], 0) end
+      key = key:match("^%s*(.-)%s*$")
+    else
+      write("Key: ")
+      key = read("*")
+    end
+    if key == "" then error("No key given", 0) end
+    if server.keys then
+      server.key = key
+      local who, err = signed({ type = "whoami" })
+      if not who then error(err, 0) end
+      describe(who)
+    end
+    settings.set("filesync.key", key)
+    settings.save()
+    print("Saved as setting filesync.key")
+  end
+
+  -- Shows a new key and writes it to `file` if given.
+  local function showKey(msg, answer, file)
+    local key = auth.unseal(server.key, msg.mac, answer.sealed)
+    colour(colours.yellow)
+    print("Key for " .. answer.name .. ":")
+    print(" " .. key)
+    colour(colours.white)
+    if file then
+      local path = shell.resolve(file)
+      local f = fs.open(path, "w")
+      if not f then error("Can't write " .. file, 0) end
+      f.write(key .. "\n")
+      f.close()
+      print("Written to /" .. path .. ", for:")
+      print(" syncupload login /" .. path)
+    else
+      print("On their computer: syncupload login")
+    end
+  end
+
+  local function needAdmin()
+    if not server.keys then
+      error("The server has no admin key (set filesync.key on it), or is syncserver-lite", 0)
+    end
+  end
+
+  local keyCommands = {}
+
+  function keyCommands.add(rest, opts)
+    if #rest < 2 then error("syncupload key add <name> <folder> ...", 0) end
+    local msg = { type = "keyadd", name = rest[1], folders = { table.unpack(rest, 2) } }
+    local answer, err = signed(msg)
+    if not answer then error(err, 0) end
+    showKey(msg, answer, opts.output)
+  end
+
+  function keyCommands.set(rest)
+    if #rest < 2 then error("syncupload key set <name> <folder> ...", 0) end
+    local answer, err = signed({ type = "keyset", name = rest[1], folders = { table.unpack(rest, 2) } })
+    if not answer then error(err, 0) end
+    print(("Key %s can now change %s"):format(rest[1], table.concat(rest, ", ", 2)))
+  end
+
+  function keyCommands.renew(rest, opts)
+    if #rest ~= 1 then error("syncupload key renew <name>", 0) end
+    local msg = { type = "keyrenew", name = rest[1] }
+    local answer, err = signed(msg)
+    if not answer then error(err, 0) end
+    print("The old key of " .. rest[1] .. " no longer works.")
+    showKey(msg, answer, opts.output)
+  end
+
+  function keyCommands.rm(rest)
+    if #rest ~= 1 then error("syncupload key rm <name>", 0) end
+    local answer, err = signed({ type = "keyrm", name = rest[1] })
+    if not answer then error(err, 0) end
+    print("Removed key " .. rest[1] .. " (their files stay)")
+  end
+
+  function keyCommands.list()
+    local answer, err = signed({ type = "keylist" })
+    if not answer then error(err, 0) end
+    if #answer.keys == 0 then print("No user keys yet (syncupload key add)"); return end
+    for _, k in ipairs(answer.keys) do
+      colour(colours.yellow); write(k.name)
+      colour(colours.white); print(": " .. table.concat(k.folders, ", "))
+    end
+  end
+
+  function commands.key(rest, opts)
+    local sub = table.remove(rest, 1)
+    if not keyCommands[sub] then error("syncupload key add|set|renew|rm|list", 0) end
+    needAdmin()
+    keyCommands[sub](rest, opts)
+  end
+end
+
+---------------------------------------------------------------------------
 -- Main
 ---------------------------------------------------------------------------
 local args = { ... }
@@ -347,6 +504,7 @@ if not commands[cmd] then printError("Unknown command " .. cmd .. " (\"syncuploa
 local opts, rest = cli.parse(args, SPEC)
 if not opts then printError(rest); return end
 if opts.mirror and cmd ~= "put" then printError("--mirror only goes with put"); return end
+if opts.output and cmd ~= "key" then printError("--output only goes with key add/renew"); return end
 
 local ok, err = pcall(function()
   connect(opts.server)

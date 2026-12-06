@@ -17,6 +17,16 @@ local function deepcopy(v)
   return t
 end
 
+-- A table as Lua source (for textutils.serialize and the tests).
+function M.serialize(x)
+  if type(x) == "table" then
+    local parts = {}
+    for k, y in pairs(x) do parts[#parts + 1] = "[" .. M.serialize(k) .. "]=" .. M.serialize(y) end
+    return "{" .. table.concat(parts, ",") .. "}"
+  elseif type(x) == "string" then return ("%q"):format(x)
+  else return tostring(x) end
+end
+
 ---------------------------------------------------------------------------
 -- In-memory file system
 ---------------------------------------------------------------------------
@@ -193,6 +203,7 @@ local function makeEnv(c, programPath)
   function rednet.open() open = true end
   function rednet.isOpen() return open end
   local function deliver(to, msg, proto)
+    if M.sniff then M.sniff(c, to, msg, proto) end
     if to ~= c and to.modem and to.online then
       M.queue(to, "rednet_message", c.id, deepcopy(msg), proto)
     end
@@ -240,6 +251,13 @@ local function makeEnv(c, programPath)
   env.term = { isColour = function() return false end, setTextColour = function() end, getSize = function() return 51, 19 end }
   env.colours = setmetatable({}, { __index = function() return 1 end })
   env.textutils = {
+    serialize = function(v) return M.serialize(v) end,
+    unserialize = function(s)
+      local f = load("return " .. s, "unserialize", "t", {})
+      if not f then return nil end
+      local ok, v = pcall(f)
+      return ok and v or nil
+    end,
     formatTime = function() return ("%06.1f"):format(M.now / 1000) end,
     pagedPrint = function(s) for l in (s .. "\n"):gmatch("(.-)\n") do env.print(l) end end,
     pagedTabulate = function(...)
@@ -283,6 +301,15 @@ function M.computer(opts)
 end
 
 -- Runs a program (path in the repository) on a computer with arguments.
+-- Runs a Lua function as a program on a computer (it gets the computer's
+-- environment as its argument).
+function M.runFn(c, fn)
+  local env = makeEnv(c, "test")
+  c.co = coroutine.create(function() return fn(env) end)
+  c.error, c.done = nil, false
+  M.queue(c, "__start")
+end
+
 -- With SIM_DIST=dist (or dist/min) the built bundles run instead.
 function M.run(c, program, ...)
   local env = makeEnv(c, program)

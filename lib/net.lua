@@ -2,26 +2,32 @@
 --
 -- Every message is a table with a `type`, sent with protocol "filesync".
 -- A request carries a random `rid`; the answer carries it back as `re`.
+-- A failed request is answered with { ok = false, err = message }.
 --
 --   client/uploader -> server       server -> asker
---   hello                            hello   name, nonce, digest, needsKey
---   manifest                         manifest files, digest
---   get     path                     file    path, data, crc
---   put     path data crc [mac]      done    nonce          (or ok=false, err)
---   delete  path [mac]               done    nonce
---   move    path to [mac]            done    nonce
---   mkdir   path [mac]               done    nonce
---   status                           status  clients
---   synced  digest label [errors]    (no answer; the client's report)
+--   hello                            hello    name, version, files, bytes, keys
+--   manifest                         manifest version, files
+--   get     path                     file     path, data
+--   put     path data                done
+--   delete  path                     done
+--   move    path to                  done
+--   mkdir   path                     done
+--   status                           status   version, clients
+--   synced  version label errors     (no answer: a client's report)
 --
---   server -> everyone: changed  name, digest   (at start-up and after changes)
+--   with keys (see lib/auth.lua):
+--   whoami                           whoami   admin, user, folders
+--   keyadd  name folders             key      name, sealed
+--   keyset  name folders             done
+--   keyrenew name                    key      name, sealed
+--   keyrm   name                     done
+--   keylist                          keylist  keys
 --
--- Changing requests are signed with the shared key (setting filesync.key):
--- mac = HMAC-SHA256(key, nonce .. request), with a nonce the server hands
--- out once (in "hello" and every "done"), so the key is never sent and a
--- recorded request can't be replayed.
-local hash = require("lib.hash")
-
+--   server -> everyone: changed  name, version   (at start-up and after changes)
+--
+-- `files` is a manifest (see lib/tree.lua). `version` changes whenever the
+-- server's folder does. With keys, changing requests carry user, time and
+-- mac (lib/auth.lua).
 local M = {}
 
 M.PROTOCOL = "filesync"
@@ -40,24 +46,10 @@ function M.open()
 end
 
 local counter = 0
--- A random token that is hard to guess (for nonces and request ids).
-function M.token()
+-- A request id that won't repeat.
+function M.newId()
   counter = counter + 1
-  return hash.hex(hash.sha256(table.concat({
-    tostring(math.random()), tostring(math.random()), tostring(os.epoch("utc")), tostring(os.clock()),
-    tostring(os.getComputerID()), tostring(counter), tostring({}),
-  }, "|"))):sub(1, 32)
-end
-
--- The text a changing request's MAC covers.
-function M.signed(nonce, req)
-  return table.concat({ nonce, req.type, req.path or "", req.to or "", req.crc or "",
-                        req.data and tostring(#req.data) or "" }, "\n")
-end
-
-function M.sign(key, nonce, req)
-  req.mac = hash.hmac(key, M.signed(nonce, req))
-  return req
+  return ("%d-%d-%d-%d"):format(os.getComputerID(), os.epoch("utc"), counter, math.random(0, 0x3FFFFFFF))
 end
 
 -- True if `ev` (from os.pullEvent) is a filesync message. Returns the sender
@@ -71,10 +63,9 @@ end
 
 -- Sends `msg` to computer `id` and waits for its answer (at most `timeout`
 -- seconds). Other events that arrive meanwhile go to onEvent(ev), if given.
--- Returns the answer, or nil plus a message (plus the server's error
--- answer, if there was one).
+-- Returns the answer, or nil plus a message.
 function M.request(id, msg, timeout, onEvent)
-  msg.rid = M.token()
+  msg.rid = msg.rid or M.newId()
   rednet.send(id, msg, M.PROTOCOL)
   local timer = os.startTimer(timeout or M.TIMEOUT)
   while true do
@@ -82,7 +73,7 @@ function M.request(id, msg, timeout, onEvent)
     local isMsg, from, answer = M.message(ev)
     if isMsg and from == id and answer.re == msg.rid then
       os.cancelTimer(timer)
-      if answer.ok == false then return nil, answer.err or "Failed", answer end
+      if answer.ok == false then return nil, answer.err or "Failed" end
       return answer
     elseif ev[1] == "timer" and ev[2] == timer then
       return nil, "No answer from server #" .. id

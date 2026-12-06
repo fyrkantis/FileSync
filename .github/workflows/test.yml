@@ -1,0 +1,36 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lua 5.2
+        run: sudo apt-get update && sudo apt-get install -y lua5.2
+
+      - name: Test the sources
+        run: lua5.2 tests/run.lua
+
+      - name: Build (normal and minified)
+        run: python3 build.py --minify
+
+      - name: Test the bundles
+        run: |
+          SIM_DIST=dist lua5.2 tests/run.lua
+          SIM_DIST=dist lua5.2 tests/lite.lua
+
+      - name: Test the minified bundles
+        run: |
+          SIM_DIST=dist/min lua5.2 tests/run.lua
+          SIM_DIST=dist/min lua5.2 tests/lite.lua
+
+      - name: Keep the built files
+        uses: actions/upload-artifact@v4
+        with:
+          name: filesync
+          path: dist/
